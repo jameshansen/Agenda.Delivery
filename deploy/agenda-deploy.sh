@@ -5,7 +5,7 @@
 # Install once on the server, as root, from a checkout of this repository:
 #   install -m 755 -o root -g root deploy/agenda-deploy.sh /usr/local/sbin/agenda-deploy
 # and let the deploy user run only this script with sudo (see /etc/sudoers.d/agenda-deploy
-# in the pull request that added this file).
+# in the pull request that added this file). The deploy user's name is kept off the repository.
 #
 # This copy runs as root and is never updated by a deploy, so a change to it is installed by
 # hand. Everything root-owned outside /opt/agenda (the systemd unit, the php-fpm pool, the
@@ -13,7 +13,11 @@
 # repository's copy differs, this script says so.
 set -eu
 
-DEPLOY_USER=${DEPLOY_USER:-deploy}
+# The deploy user is whoever ran this through sudo, so its name never has to be written here.
+DEPLOY_USER=${SUDO_USER:-}
+case "$DEPLOY_USER" in
+  ""|root) echo "Run this through sudo as the deploy user" >&2; exit 1 ;;
+esac
 STAGE=$(getent passwd "$DEPLOY_USER" | cut -d: -f6)/agenda-src
 DEST=/opt/agenda
 
