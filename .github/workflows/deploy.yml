@@ -1,0 +1,99 @@
+# Publishes master to the VPS over SSH.
+# The runner copies the code into the deploy user's staging folder, then runs the one
+# root-owned script that user may run with sudo (deploy/agenda-deploy.sh, installed on the
+# server as /usr/local/sbin/agenda-deploy). That script installs the code into /opt/agenda
+# and restarts the service, the same way deploy/install.sh does.
+name: Deploy
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      migrations_applied:
+        description: "I have applied the new files in deploy/migrations on the server"
+        type: boolean
+        default: false
+
+# One deploy at a time; a newer push waits for the one already running.
+concurrency:
+  group: deploy-vps
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the secrets are set
+        env:
+          HAS_KEY: ${{ secrets.VPS_SSH_KEY != '' }}
+          HAS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS != '' }}
+        run: |
+          missing=""
+          [ -n "$VPS_HOST" ] || missing="$missing VPS_HOST"
+          [ -n "$VPS_USER" ] || missing="$missing VPS_USER"
+          [ "$HAS_KEY" = true ] || missing="$missing VPS_SSH_KEY"
+          [ "$HAS_KNOWN_HOSTS" = true ] || missing="$missing VPS_KNOWN_HOSTS"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing"
+            exit 1
+          fi
+
+      - name: Set up SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # The server's host key, so a server pretending to be the VPS is refused.
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<CONF
+          Host vps
+            HostName $VPS_HOST
+            User $VPS_USER
+            Port ${VPS_PORT:-22}
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            BatchMode yes
+          CONF
+
+      - name: Copy the code to the staging folder
+        run: |
+          rsync -rlptz --delete \
+            --exclude=.git/ --exclude=.github/ \
+            --include=/config.example.php --exclude=/config.php --exclude='/config.*.php' \
+            --exclude=/data/ --exclude=whatsapp/node_modules/ --exclude=__pycache__/ \
+            ./ vps:agenda-src/
+
+      - name: Install on the server and restart
+        env:
+          MIGRATIONS_APPLIED: ${{ inputs.migrations_applied }}
+        run: |
+          if [ "$MIGRATIONS_APPLIED" = true ]; then
+            ssh vps sudo /usr/local/sbin/agenda-deploy --migrations-applied
+          else
+            ssh vps sudo /usr/local/sbin/agenda-deploy
+          fi
+
+      - name: Check the site answers
+        run: |
+          sleep 5
+          curl -fsS -o /dev/null -w 'agenda.delivery answered %{http_code}\n' https://agenda.delivery/
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
