@@ -47,7 +47,7 @@ It's a small project running on a single $20/month server and a $20/month Ollama
 ## What works
 
 - Public agenda pages, including pages that only render with scripts.
-- YouTube and any other video site yt-dlp can read captions from.
+- YouTube and any other video site yt-dlp can read captions from. A recording on an organization's own video site, such as Sliq Harmony, is opened in Chrome to find the caption file or stream its player loads; when it has none that can be read, the recording page's own text (title, times, agenda index) is used instead and marked as such.
 
 ### Not yet
 

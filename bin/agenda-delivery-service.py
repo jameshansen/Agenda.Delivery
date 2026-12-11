@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -596,6 +597,11 @@ XVFB = shutil.which("xvfb-run", path=PATH)
 YTDLP = shutil.which("yt-dlp", path=PATH) or "yt-dlp"
 
 
+def is_youtube(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in ("youtube.com", "youtu.be") or host.endswith((".youtube.com", ".youtu.be"))
+
+
 def run_tool(tool: str, args: list, mid: int | None, target: str) -> dict:
     """Runs one executable for an agent, waiting for its turn. Every run is a row in the job table."""
     if tool not in ("render", "pdftotext", "yt-dlp") or not all(isinstance(a, str) for a in args):
@@ -612,7 +618,8 @@ def run_tool(tool: str, args: list, mid: int | None, target: str) -> dict:
             held = LIMITS[tool].acquire(timeout=JOB_WAIT)
             if not held:
                 raise TimeoutError(f"{tool} is busy, try again later")
-            if tool == "yt-dlp":
+            # The pause after a 429 is YouTube's; a council's own video site is asked as usual.
+            if tool == "yt-dlp" and is_youtube(target):
                 if time.time() < YT["until"]:
                     raise RuntimeError(f"YouTube asked for fewer requests, so videos wait until {time.strftime('%H:%M', time.localtime(YT['until']))}. Try again after that")
                 time.sleep(max(0.0, YT["last"] + YT_GAP - time.time()))
@@ -630,7 +637,7 @@ def run_tool(tool: str, args: list, mid: int | None, target: str) -> dict:
         # yt-dlp's notice about this Python version comes with every run and isn't about the job.
         err_text = "\n".join(l for l in err.decode("utf-8", "replace").splitlines() if not l.startswith("Deprecated Feature:"))
         result = {"exit": proc.returncode, "stdout": out.decode("utf-8", "replace"), "stderr": err_text}
-        if tool == "yt-dlp" and "HTTP Error 429" in err_text:
+        if tool == "yt-dlp" and is_youtube(target) and "HTTP Error 429" in err_text:
             YT["until"] = time.time() + YT_COOLDOWN
             log(f"YouTube said 429, pausing yt-dlp for {YT_COOLDOWN // 60} minutes")
     except Exception as e:
@@ -656,7 +663,7 @@ def tool_argv(tool: str, args: list, slot: int | None) -> tuple[list, int]:
             raise ValueError("render needs an http(s) URL")
         argv = [PYTHON, os.path.join(ROOT, "bin/render.py"), url, f"{DATA}/browser/profile{slot}"]
         if len(args) > 1:
-            argv += ["--save", args[1]]
+            argv += ["--media"] if args[1] == "--media" else ["--save", args[1]]
         # A virtual display lets Chrome run as a normal window, which bot checks accept where they refuse headless.
         if XVFB:
             argv = [XVFB, "-a", "-s", "-screen 0 1366x900x24"] + argv

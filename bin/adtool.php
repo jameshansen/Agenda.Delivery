@@ -19,7 +19,9 @@ adtool fetch URL [--page N]            a page's text and links (plain HTTP, fast
 adtool render URL [--page N]           the same through a real Chrome, for pages that need scripts or block plain HTTP
 adtool pdf URL [--page N]              a PDF's text
 adtool videos URL                      recent videos on a YouTube channel or playlist (url, title, date)
-adtool transcript URL [--page N]       a video's captions as text, members' names corrected
+adtool transcript URL [--page N]       a video's captions as text, members' names corrected; a recording on the
+                                       organization's own site is opened in Chrome, and when it has no captions
+                                       that can be read, its page's own text comes back instead, marked NO CAPTIONS
 
 Saving (read the agenda or transcript first; its summary is written for you)
 adtool save-agenda URL --type KEY --title T --date YYYY-MM-DD    record an agenda of a meeting type this monitor tracks
@@ -303,29 +305,111 @@ function list_videos(string $url): string
     return implode("\n", yt_dlp([...$args, $url])) . "\n";
 }
 
+function is_youtube(string $url): bool
+{
+    return (bool)preg_match('#(^|\.)(youtube\.com|youtu\.be)$#i', (string)parse_url($url, PHP_URL_HOST));
+}
+
+// Captions as text, members' names corrected. A video on a council's own site (Sliq Harmony, Granicus and the like)
+// has no page yt-dlp understands, so the player is opened in Chrome to find its caption files or stream; when it has
+// none that can be read, the recording page's own text (title, times, agenda index) stands in, marked as such and
+// not kept as a transcript, so captions posted later are still picked up.
 function transcript(string $url): string
 {
     need_url($url);
-    return cached('transcript', $url, function () use ($url) {
-        $dir = scratch() . '/vtt-' . bin2hex(random_bytes(4));
-        mkdir($dir);
-        try {
+    try {
+        $text = cached('transcript', $url, fn() => is_youtube($url) ? ytdlp_captions($url) : page_captions($url), 86400 * 30);
+    } catch (NoCaptions $e) {
+        if (is_youtube($url)) throw new RuntimeException('this video has no captions');
+        $text = recording_page_text($url);
+    }
+    file_put_contents(cache_path('text', $url), $text);
+    return $text;
+}
+
+final class NoCaptions extends RuntimeException {}
+
+function fix_names(string $text): string
+{
+    return correct_names($text, array_filter(explode("\n", (string)current_monitor()['members'])));
+}
+
+// A video's own caption track through yt-dlp, from a video page or a stream manifest.
+function ytdlp_captions(string $url, bool $auto = true): string
+{
+    $dir = scratch() . '/vtt-' . bin2hex(random_bytes(4));
+    mkdir($dir);
+    try {
+        if ($auto) {
             // One English track per video, since each track is another request and YouTube limits how many it answers.
             // "en" is the captions a person wrote when there are some, and otherwise the automatic ones; "en-orig" is
             // asked for only when a video has no "en" track at all.
             $get = fn(string $lang) => yt_dlp(['--skip-download', '--write-subs', '--write-auto-subs', '--sub-langs', $lang, '--sub-format', 'vtt', '-o', "$dir/v", $url]);
             $get('en');
             if (!glob("$dir/*.vtt")) $get('en-orig');
-            $files = glob("$dir/*.vtt");
-            if (!$files) throw new RuntimeException('this video has no captions');
-            $text = correct_names(vtt_to_text((string)file_get_contents($files[0])), array_filter(explode("\n", current_monitor()['members'])));
-        } finally {
-            array_map('unlink', glob("$dir/*") ?: []);
-            rmdir($dir);
+        } else {
+            // A stream's caption tracks are often labelled "und" or "eng" rather than "en", and it rarely has more than one.
+            yt_dlp(['--skip-download', '--write-subs', '--sub-langs', 'all', '--sub-format', 'vtt/srt/best', '-o', "$dir/v", $url]);
         }
-        file_put_contents(cache_path('text', $url), $text);
-        return $text;
-    }, 86400 * 30);
+        $files = array_merge(glob("$dir/*.vtt") ?: [], glob("$dir/*.srt") ?: []);
+        if (!$files) throw new NoCaptions('this video has no captions');
+        return fix_names(vtt_to_text((string)file_get_contents($files[0])));
+    } finally {
+        array_map('unlink', glob("$dir/*") ?: []);
+        rmdir($dir);
+    }
+}
+
+// Captions for a recording on a council's own site: yt-dlp first, since it reads many video sites; then the caption
+// files and streams the page's player loads in Chrome.
+function page_captions(string $url): string
+{
+    try {
+        return ytdlp_captions($url, false);
+    } catch (RuntimeException $e) {
+        // Unsupported URL or no captions there; the player itself may still have them.
+    }
+    $found = caption_sources(media_probe($url)['urls']);
+    foreach ($found['captions'] as $c) {
+        [$code, $body] = http_request('GET', $c, null, [], 30);
+        $text = $code === 200 ? fix_names(vtt_to_text((string)$body)) : '';
+        if (mb_strlen($text) >= 100) return $text;
+    }
+    foreach ($found['manifests'] as $m) {
+        try {
+            $text = ytdlp_captions($m, false);
+            if (mb_strlen($text) >= 100) return $text;
+        } catch (RuntimeException $e) {
+            // The next stream, if there is one.
+        }
+    }
+    throw new NoCaptions('this video has no captions');
+}
+
+// Chrome opens the page and starts its player muted; the page's HTML and every address it loaded come back.
+// Kept an hour, so the caption search and the page-text fallback share one load.
+function media_probe(string $url): array
+{
+    $json = cached('media', $url, function () use ($url) {
+        $r = run_tool('render', [$url, '--media'], $url);
+        if ($r['exit'] !== 0) throw new RuntimeException("browser failed ({$r['exit']}): " . mb_substr($r['stderr'] ?: $r['stdout'], -300));
+        return $r['stdout'];
+    }, 3600);
+    $probe = json_decode($json, true);
+    if (!is_array($probe) || !isset($probe['html'], $probe['urls'])) {
+        @unlink(cache_path('media', $url));
+        throw new RuntimeException('the browser gave back nothing readable for that page');
+    }
+    return $probe;
+}
+
+// What a recording page says about the meeting when its captions can't be read.
+function recording_page_text(string $url): string
+{
+    [$text] = html_to_text(media_probe($url)['html'], $url);
+    if (mb_strlen($text) < 200) throw new RuntimeException("this video has no captions that can be read, and its page has almost no text about the meeting");
+    return "NO CAPTIONS: this recording's captions couldn't be read, so this is the text of its page instead (its title, times and any "
+        . "agenda index or speaker list). It shows what was on the agenda, not what was said.\n\n" . mb_substr($text, 0, 60000);
 }
 
 // ---- saving ------------------------------------------------------------------

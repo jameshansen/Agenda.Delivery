@@ -1,11 +1,13 @@
 """Load one page in headless Chrome and print its HTML, frames included.
 
-Usage: render.py URL PROFILE_DIR [--save FILE]
+Usage: render.py URL PROFILE_DIR [--save FILE | --media]
 With --save, the URL is downloaded through the browser to FILE instead, for files a site only
-hands to a real browser. adtool runs this inside a browser slot, so at most two run at once.
+hands to a real browser. With --media, the page's video players are started muted and the output
+is JSON: the page's HTML and every address it loaded, so adtool can find caption files and streams. adtool runs this inside a browser slot, so at most two run at once.
 """
 import base64
 import fcntl
+import json
 import os
 import re
 import subprocess
@@ -89,7 +91,64 @@ def save(driver: uc.Chrome, url: str, path: str) -> None:
         f.write(base64.b64decode(data))
 
 
-def main(url: str, profile: str, save_to: str | None) -> None:
+# Run in the page and in each frame: start every player muted, so it asks for its stream and captions.
+PLAY = """document.querySelectorAll('video, audio').forEach(v => { try { v.muted = true; const p = v.play(); if (p) p.catch(() => {}); } catch (e) {} });
+const cc = [...document.querySelectorAll('button, [role=button], a')].find(b => /^(cc|closed captions?|captions?|subtitles?)$/i.test(
+    (b.getAttribute('aria-label') || b.title || b.textContent || '').trim()));
+if (cc) { try { cc.click(); } catch (e) {} }"""
+# Every address the page asked for (players fetch streams and captions with scripts, so they show only here)
+# and the sources written into its media tags.
+COLLECT = """const urls = performance.getEntriesByType('resource').map(e => e.name);
+document.querySelectorAll('video, audio, source, track').forEach(el => { for (const k of ['src', 'currentSrc']) if (el[k]) urls.push(el[k]); });
+return urls;"""
+
+
+def in_frames(driver: uc.Chrome, script: str) -> list:
+    """Runs script in the page and its first frames; returns what each gave back."""
+    out = [driver.execute_script(script)]
+    for frame in driver.find_elements("css selector", "iframe")[:5]:
+        try:
+            driver.switch_to.frame(frame)
+            out.append(driver.execute_script(script))
+        except Exception:
+            pass
+        finally:
+            driver.switch_to.default_content()
+    return out
+
+
+def page_html(driver: uc.Chrome) -> str:
+    html = driver.page_source
+    # Content inside same-origin frames is invisible in page_source; append it.
+    for i, frame in enumerate(driver.find_elements("css selector", "iframe")[:5]):
+        try:
+            driver.switch_to.frame(frame)
+            html += f"\n<!-- frame {i} -->\n" + driver.page_source
+        except Exception:
+            pass
+        finally:
+            driver.switch_to.default_content()
+    return html
+
+
+def media(driver: uc.Chrome, url: str) -> None:
+    # The resource list stops at 250 entries unless told otherwise, and a playing stream fills it fast.
+    try:
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument",
+                               {"source": "try { performance.setResourceTimingBufferSize(5000); } catch (e) {}"})
+    except Exception:
+        pass
+    driver.get(url)
+    settle(driver)
+    in_frames(driver, PLAY)
+    time.sleep(8)  # long enough for a player to fetch its manifest, first segments and caption file
+    urls = {}  # an ordered set
+    for found in in_frames(driver, COLLECT):
+        urls.update((u, None) for u in (found or []) if isinstance(u, str))
+    sys.stdout.write(json.dumps({"html": page_html(driver), "urls": list(urls)[:2000]}))
+
+
+def main(url: str, profile: str, save_to: str | None, want_media: bool = False) -> None:
     driver = start(profile)
     try:
         driver.set_page_load_timeout(60)
@@ -102,26 +161,20 @@ def main(url: str, profile: str, save_to: str | None) -> None:
             settle(driver)
             save(driver, url, save_to)
             return
+        if want_media:
+            media(driver, url)
+            return
         driver.get(url)
         settle(driver)
         driver.execute_script("window.scrollTo(0, document.body.scrollHeight)")
         time.sleep(2)
-        html = driver.page_source
-        # Content inside same-origin frames is invisible in page_source; append it.
-        for i, frame in enumerate(driver.find_elements("css selector", "iframe")[:5]):
-            try:
-                driver.switch_to.frame(frame)
-                html += f"\n<!-- frame {i} -->\n" + driver.page_source
-            except Exception:
-                pass
-            finally:
-                driver.switch_to.default_content()
-        sys.stdout.write(html)
+        sys.stdout.write(page_html(driver))
     finally:
         driver.quit()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (3, 5) or (len(sys.argv) == 5 and sys.argv[3] != "--save"):
+    if (len(sys.argv) not in (3, 4, 5) or (len(sys.argv) == 5 and sys.argv[3] != "--save")
+            or (len(sys.argv) == 4 and sys.argv[3] != "--media")):
         sys.exit(__doc__)
-    main(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) == 5 else None)
+    main(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) == 5 else None, len(sys.argv) == 4)

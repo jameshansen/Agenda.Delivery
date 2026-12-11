@@ -37,6 +37,13 @@ ok(parse_args(['pdf', 'L12', '--page', '2'])['_'] === ['pdf', 'L12'], 'link hand
 $vtt = "WEBVTT\nKind: captions\n\n00:00:01.000 --> 00:00:02.000\ngood evening\n\n00:00:02.000 --> 00:00:03.000\ngood evening\nwe'll call<00:00:02.500><c> the</c> meeting\n";
 ok(vtt_to_text($vtt) === "good evening we'll call the meeting", 'vtt rolling captions deduped: ' . vtt_to_text($vtt));
 
+$srt = "1\n00:00:01,000 --> 00:00:03,000\n<i>Good morning.</i>\n\n2\n00:00:03,000 --> 00:00:05,000\nI call this meeting to order.\n";
+ok(vtt_to_text($srt) === 'Good morning. I call this meeting to order.', 'srt captions read the same way: ' . vtt_to_text($srt));
+$found = caption_sources(['https://v.example/live/master.m3u8?t=1', 'blob:https://v.example/x', 'https://v.example/cc/22104.vtt',
+    'https://v.example/app.js', 'https://v.example/live/master.m3u8?t=1', 'https://v.example/cc/22104.SRT?lang=en', 'data:text/vtt,x']);
+ok($found === ['captions' => ['https://v.example/cc/22104.vtt', 'https://v.example/cc/22104.SRT?lang=en'], 'manifests' => ['https://v.example/live/master.m3u8?t=1']],
+    "a player's caption files and streams are picked from what it loaded");
+
 // Links
 ok(absolute_url('../a/b.pdf', 'https://x.ca/en/c/d.aspx') === 'https://x.ca/en/a/b.pdf', 'relative ../');
 ok(absolute_url('/f.pdf', 'https://x.ca/en/c/') === 'https://x.ca/f.pdf', 'root relative');

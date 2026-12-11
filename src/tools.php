@@ -66,6 +66,21 @@ function vtt_to_text(string $vtt): string
     return implode(' ', $out);
 }
 
+// From the addresses a video player loaded (or put in its <video>, <source> and <track> tags), the caption files
+// to read and the stream manifests whose caption tracks yt-dlp can pull. Caption files come first, since they're
+// one plain download; blob: and data: addresses are the player's own and lead nowhere.
+function caption_sources(array $urls): array
+{
+    $captions = $manifests = [];
+    foreach ($urls as $u) {
+        if (!is_string($u) || !preg_match('#^https?://#i', $u)) continue;
+        $path = strtolower((string)parse_url($u, PHP_URL_PATH));
+        if (preg_match('/\.(vtt|webvtt|srt)$/', $path)) $captions[$u] = true;
+        elseif (preg_match('/\.m3u8$/', $path) || str_contains($path, '/manifest(format=m3u8')) $manifests[$u] = true;
+    }
+    return ['captions' => array_keys($captions), 'manifests' => array_slice(array_keys($manifests), 0, 3)];
+}
+
 // Auto captions mangle surnames ("Councillor Fergusen"). After a title or a member's first name,
 // swap the next word for the closest member surname when it is close enough.
 // ponytail: only corrects names that follow a title or first name; bare surnames mid-sentence stay as captioned
